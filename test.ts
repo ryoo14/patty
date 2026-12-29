@@ -3,14 +3,17 @@ import { CommandBuilder } from "@david/dax"
 
 function pattyTest(
   testName: string,
-  fn: () => void | Promise<void>,
+  fn: (tmpDir: string) => void | Promise<void>,
 ) {
   Deno.test(testName, async () => {
     const tmpDir = Deno.makeTempDirSync()
-    Deno.mkdirSync(`${tmpDir}/patty`)
-    await builder.command(`export PATTY_ROOT=${tmpDir}/patty`).exportEnv()
-    await fn()
-    Deno.removeSync(tmpDir, { recursive: true })
+    try {
+      Deno.mkdirSync(`${tmpDir}/patty`)
+      await builder.command(`export PATTY_ROOT=${tmpDir}/patty`).exportEnv()
+      await fn(tmpDir)
+    } finally {
+      Deno.removeSync(tmpDir, { recursive: true })
+    }
   })
 }
 
@@ -33,24 +36,43 @@ pattyTest("root", async () => {
 })
 
 // get
-pattyTest("getDefault", async () => {
-  await builder.command("deno run -A main.ts get -q https://github.com/ryoo14/patty").spawn()
-  assertMatch(
-    await builder.command("ls -d $PATTY_ROOT/github.com/ryoo14/patty").text(),
-    /\/patty\/github.com\/ryoo14\/patty/,
-  )
+async function runGet(tmpDir: string, remoteUrl: string, args: string[] = [remoteUrl]) {
+  const git = builder.cwd(tmpDir)
+  await git.command("git init -q -b main remote").spawn()
+  await git.command("git -C remote -c user.name=Patty -c user.email=patty@example.invalid -c commit.gpgSign=false commit -qm fixture --allow-empty").spawn()
+  await git.command("git -C remote branch test_branch").spawn()
+
+  // Keep the CLI and git clone real, but redirect only the expected URL to the fixture.
+  return await builder.env({
+    GIT_CONFIG_COUNT: "1",
+    GIT_CONFIG_KEY_0: `url.${tmpDir}/remote.insteadOf`,
+    GIT_CONFIG_VALUE_0: remoteUrl,
+    GIT_ALLOW_PROTOCOL: "file",
+  }).command(["deno", "run", "-A", "--preload=./tests/fixtures/github.ts", "main.ts", "get", "-q", ...args]).text()
+}
+
+pattyTest("getDefault", async (tmpDir) => {
+  const lookup = await runGet(tmpDir, "https://github.com/ryoo14/patty")
+  assertEquals(lookup, "")
+  assertEquals(await builder.command("git -C $PATTY_ROOT/github.com/ryoo14/patty log -1 --format=%s").text(), "fixture")
 })
 
-pattyTest("getOnlyUserAndRepo", async () => {
-  await builder.command("deno run -A main.ts get -q github.com/ryoo14/test_repo").spawn()
-  assertMatch(
-    await builder.command("ls -d $PATTY_ROOT/github.com/ryoo14/test_repo").text(),
-    /\/patty\/github.com\/ryoo14\/test_repo/,
-  )
+pattyTest("getWithoutScheme", async (tmpDir) => {
+  const lookup = await runGet(tmpDir, "https://github.com/ryoo14/test_repo", ["github.com/ryoo14/test_repo"])
+  assertEquals(lookup, "")
+  assertEquals(await builder.command("git -C $PATTY_ROOT/github.com/ryoo14/test_repo log -1 --format=%s").text(), "fixture")
 })
 
-pattyTest("getSpecifiedBranch", async () => {
-  await builder.command("deno run -A main.ts get -b test_branch -q https://github.com/ryoo14/test_repo").spawn()
+pattyTest("getOnlyUserAndRepo", async (tmpDir) => {
+  const lookup = await runGet(tmpDir, "https://github.com/ryoo14/test_repo", ["ryoo14/test_repo"])
+  assertEquals(lookup, "https://api.github.com/repos/ryoo14/test_repo")
+  assertEquals(await builder.command("git -C $PATTY_ROOT/github.com/ryoo14/test_repo log -1 --format=%s").text(), "fixture")
+})
+
+pattyTest("getSpecifiedBranch", async (tmpDir) => {
+  const url = "https://github.com/ryoo14/test_repo"
+  const lookup = await runGet(tmpDir, url, ["-b", "test_branch", url])
+  assertEquals(lookup, "")
   const branches = await builder.command("git -C $PATTY_ROOT/github.com/ryoo14/test_repo branch").lines()
   assertEquals(branches.length, 1)
   assertEquals(branches[0], "* test_branch")
